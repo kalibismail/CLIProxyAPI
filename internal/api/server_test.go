@@ -607,6 +607,85 @@ func TestHomeCodexAlphaSearchEndsSelectionAcrossDirectHTTPPaths(t *testing.T) {
 	}
 }
 
+func TestClaudeMessagesReportsSubscriptionRefusalAndFallbackCooldown(t *testing.T) {
+	const model = "claude-sonnet-4-6"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-refused-account" {
+			t.Error("the proxy sent a request using a credential in cooldown")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization.","details":{"error_code":"oauth_not_allowed_for_organization"}}}`)
+	}))
+	defer upstream.Close()
+
+	server := newTestServer(t)
+	manager := server.handlers.AuthManager
+	manager.SetRetryConfig(0, 0, 0)
+	manager.RegisterExecutor(executor.NewClaudeExecutor(server.cfg))
+	for index, id := range []string{"test-refused-account", "test-cooling-account-a", "test-cooling-account-b"} {
+		credential := &auth.Auth{
+			ID:       id,
+			Provider: "claude",
+			Status:   auth.StatusActive,
+			Attributes: map[string]string{
+				auth.AttributeAPIKey: id,
+				"base_url":           upstream.URL,
+			},
+		}
+		if index > 0 {
+			reset := time.Now().Add(time.Duration(index) * time.Hour)
+			credential.ModelStates = map[string]*auth.ModelState{
+				model: {
+					Status:         auth.StatusError,
+					Unavailable:    true,
+					NextRetryAfter: reset,
+					Quota:          auth.QuotaState{Exceeded: true, NextRecoverAt: reset},
+				},
+			}
+		}
+		registry.GetGlobalRegistry().RegisterClient(id, credential.Provider, []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+		if _, err := manager.Register(context.Background(), credential); err != nil {
+			t.Fatalf("register credential %s: %v", id, err)
+		}
+	}
+
+	reply := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(
+		`{"model":"claude-sonnet-4-6","max_tokens":128,"messages":[{"role":"user","content":"Hello"}],"stream":true}`,
+	))
+	req.Header.Set("Authorization", "Bearer test-key")
+	req.Header.Set("Content-Type", "application/json")
+	server.engine.ServeHTTP(reply, req)
+
+	if reply.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403. Body: %s", reply.Code, reply.Body)
+	}
+	var payload struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(reply.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	message := payload.Error.Message
+	if !strings.Contains(message, "Claude refused subscription sign-in for one account") ||
+		!strings.Contains(message, "remaining eligible accounts are waiting for their usage limits to reset") {
+		t.Fatalf("response must explain the refused sign-in and usage cooldown. Body: %s", reply.Body)
+	}
+	_, resetText, _ := strings.Cut(message, "Earliest reset in ")
+	reset, err := time.ParseDuration(strings.TrimSuffix(resetText, "."))
+	if err != nil || reset <= 0 || reset > time.Hour {
+		t.Fatalf("response must show the first account's reset. Body: %s", reply.Body)
+	}
+	if strings.Contains(reply.Body.String(), "oauth_not_allowed_for_organization") ||
+		strings.Contains(reply.Body.String(), "test-refused-account") {
+		t.Fatalf("response exposed the upstream error or credential identity. Body: %s", reply.Body)
+	}
+}
+
 func newTestServer(t *testing.T) *Server {
 	t.Helper()
 	return newTestServerWithOptions(t)

@@ -322,7 +322,33 @@ func roundPickFailureError(lastErr, upstreamErr, errPick error) error {
 	if isSchedulerRejectError(errPick) {
 		return markRoundEndedBySchedulerReject(preferred)
 	}
+	attempt, upstream := preferred.(*upstreamExecutionAttemptError)
+	var cooldown *modelCooldownError
+	if upstream && attempt.provider == "claude" &&
+		statusCodeFromError(attempt) == http.StatusForbidden &&
+		errors.As(errPick, &cooldown) &&
+		ojson.GetBytesNoCopy([]byte(attempt.Error()), "error.details.error_code").String() == "oauth_not_allowed_for_organization" {
+		annotated := *attempt
+		annotated.cause = &claudeSubscriptionCooldownError{
+			cause:   attempt.cause,
+			resetIn: cooldown.resetIn,
+		}
+		return &annotated
+	}
 	return preferred
+}
+
+type claudeSubscriptionCooldownError struct {
+	cause   error
+	resetIn time.Duration
+}
+
+func (e *claudeSubscriptionCooldownError) Error() string {
+	return fmt.Sprintf("Claude refused subscription sign-in for one account. The remaining eligible accounts are waiting for their usage limits to reset. Earliest reset in %s.", e.resetIn.Round(time.Second))
+}
+
+func (e *claudeSubscriptionCooldownError) Unwrap() error {
+	return e.cause
 }
 
 func preferredExecutionAttemptError(fallback, upstream error) error {
